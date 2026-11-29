@@ -1,100 +1,178 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/markusressel/polybar-addons/internal/util"
 )
 
 const (
-	DiskStatsPath    = "/proc/diskstats"
-	TmpStatsFilePath = "/dev/shm/disk_traffic_last_stats"
+	DiskStatsPath = "/proc/diskstats"
 
 	// SectorSize see: https://stackoverflow.com/questions/37248948/how-to-get-disk-read-write-bytes-per-second-from-proc-in-programming-on-linux
 	SectorSize = 512
+
+	defaultRampMaxRead  = 100 * 1024 * 1024
+	defaultRampMaxWrite = 90 * 1024 * 1024
+
+	statsFileName = "polybar-disk-traffic.last"
+
+	// Visually empty but occupies one cell (BRAILLE PATTERN BLANK, U+2800).
+	rampEmpty = "⠀"
 )
+
+var (
+	ramp         = [...]string{"▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"}
+	mainDeviceRe = regexp.MustCompile(`^(sd[a-z]|vd[a-z]|xvd[a-z]|hd[a-z]|nvme\d+n\d+|mmcblk\d+)$`)
+
+	rampMaxRead  = envInt64("POLYBAR_DISK_RAMP_READ_BPS", defaultRampMaxRead)
+	rampMaxWrite = envInt64("POLYBAR_DISK_RAMP_WRITE_BPS", defaultRampMaxWrite)
+)
+
+func envInt64(name string, def int64) int64 {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
+}
+
+// rampChar maps a rate in bytes/sec onto the ramp against a given max.
+// Returns a visually empty character only when the rate is exactly zero.
+func rampChar(rate, maxBytesPerSec float64) string {
+	if rate <= 0 {
+		return rampEmpty
+	}
+	if rate >= maxBytesPerSec {
+		return ramp[len(ramp)-1]
+	}
+	idx := int((rate / maxBytesPerSec) * float64(len(ramp)-1))
+	if idx > len(ramp)-1 {
+		idx = len(ramp) - 1
+	}
+	return ramp[idx]
+}
+
+// statsFilePath returns a per-user private path for the last-stats snapshot.
+// Prefers $XDG_RUNTIME_DIR (mode 0700) over the shared /tmp fallback.
+func statsFilePath() string {
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return filepath.Join(dir, statsFileName)
+	}
+	return filepath.Join(os.TempDir(), statsFileName)
+}
 
 // Outputs the current disk IO
 //
+// Placeholders: %reads% %writes% %ramp_read% %ramp_write%
+//
 // Examples:
-// > disk "↑%reads% ↓%writes%"
-// ↑   0.0 B/s ↓   7.6MB/s
+// > disk "%ramp_read%↑%reads% %ramp_write%↓%writes%"
+// ▃↑   1.2MB/s ⠀↓   0.0 B/s
 func main() {
-	var template string
-	if len(os.Args[1:]) <= 0 {
-		template = "↑%reads% ↓%writes%"
-	} else {
+	template := "%ramp_read%↑%reads% %ramp_write%↓%writes%"
+	if len(os.Args) >= 2 {
 		template = os.Args[1]
 	}
 
 	lastStats, lastTime, err := loadLastStats()
-	_ = updateLastStats()
-
-	currentStats, err := getCurrentStats()
 	if err != nil {
-		fmt.Printf("ERR")
+		// First run, or the snapshot is missing / corrupt: snapshot now,
+		// print zeros. A write failure here is logged but cannot be
+		// recovered from this run.
+		if werr := updateLastStats(); werr != nil {
+			fmt.Fprintf(os.Stderr, "disk-traffic: snapshot write failed: %v\n", werr)
+		}
+		fmt.Print(util.ReplacePlaceholders(template, emptyPlaceholders()))
 		return
 	}
 
-	var lastTotalReads, lastTotalWrites int64
-	if lastStats != nil {
-		lastTotalReads, lastTotalWrites = aggregate(lastStats)
-	} else {
-		lastTotalReads, lastTotalWrites = 0, 0
+	// Read /proc/diskstats exactly once for this run.
+	currentText, err := readStatsFile(DiskStatsPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "disk-traffic: read %s: %v\n", DiskStatsPath, err)
+		return
+	}
+	currentStats, err := parseStats(currentText)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "disk-traffic: parse %s: %v\n", DiskStatsPath, err)
+		return
 	}
 
-	currTotalReads, currTotalWrites := aggregate(currentStats)
+	// Persist the snapshot we just read. Non-fatal: the rate computed
+	// below is still real, just over a longer interval next run if the
+	// write keeps failing.
+	if err := writeStatsAtomically(statsFilePath(), currentText); err != nil {
+		fmt.Fprintf(os.Stderr, "disk-traffic: snapshot write failed: %v\n", err)
+	}
 
-	diff := time.Now().Sub(lastTime)
+	lastTotalReads, lastTotalWrites := aggregate(getMainStats(lastStats))
+	currTotalReads, currTotalWrites := aggregate(getMainStats(currentStats))
+
+	elapsed := time.Since(lastTime)
+	seconds := elapsed.Seconds()
+	if seconds <= 0 {
+		// No measurable interval: emit zeros rather than fabricating a
+		// 1-second window that the formatted rate and ramp would disagree on.
+		fmt.Print(util.ReplacePlaceholders(template, emptyPlaceholders()))
+		return
+	}
 
 	readsSinceLast := currTotalReads - lastTotalReads
 	writesSinceLast := currTotalWrites - lastTotalWrites
+	if readsSinceLast < 0 {
+		readsSinceLast = 0
+	}
+	if writesSinceLast < 0 {
+		writesSinceLast = 0
+	}
 
-	formattedReads := util.FormatDataRate(readsSinceLast, diff)
-	formattedWrites := util.FormatDataRate(writesSinceLast, diff)
+	placeholders := map[string]string{
+		"reads":      util.FormatDataRate(readsSinceLast, elapsed),
+		"writes":     util.FormatDataRate(writesSinceLast, elapsed),
+		"ramp_read":  rampChar(float64(readsSinceLast)/seconds, float64(rampMaxRead)),
+		"ramp_write": rampChar(float64(writesSinceLast)/seconds, float64(rampMaxWrite)),
+	}
+	fmt.Print(util.ReplacePlaceholders(template, placeholders))
+}
 
-	placeholders := map[string]string{}
-	placeholders["reads"] = formattedReads
-	placeholders["writes"] = formattedWrites
-
-	result := util.ReplacePlaceholders(template, placeholders)
-
-	fmt.Print(result)
+func emptyPlaceholders() map[string]string {
+	return map[string]string{
+		"reads":      "0.0 B/s",
+		"writes":     "0.0 B/s",
+		"ramp_read":  rampEmpty,
+		"ramp_write": rampEmpty,
+	}
 }
 
 func loadLastStats() ([]StatItem, time.Time, error) {
-	finfo, err := os.Stat(TmpStatsFilePath)
+	path := statsFilePath()
+	finfo, err := os.Stat(path)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	stats, err := getStats(TmpStatsFilePath)
+	text, err := readLastStatsText(path)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	return stats, finfo.ModTime(), err
-}
-
-func getCurrentStats() ([]StatItem, error) {
-	return getStats(DiskStatsPath)
-}
-
-func getStats(path string) ([]StatItem, error) {
-	text, err := readStatsFile(path)
-	if err != nil {
-		return nil, err
-	}
-
 	stats, err := parseStats(text)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
-
-	return getMainStats(stats), nil
+	return stats, finfo.ModTime(), nil
 }
 
 func updateLastStats() error {
@@ -102,12 +180,58 @@ func updateLastStats() error {
 	if err != nil {
 		return err
 	}
-	return util.WriteTextToFile(text, TmpStatsFilePath)
+	return writeStatsAtomically(statsFilePath(), text)
+}
+
+// readStatsFile reads /proc/diskstats (procfs: symlinks irrelevant).
+func readStatsFile(path string) (string, error) {
+	text, err := util.ReadTextFromFile(path)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(text), nil
+}
+
+// readLastStatsText reads the snapshot without following symlinks, so a
+// pre-planted link in a shared fallback directory cannot redirect us to
+// some other file.
+func readLastStatsText(path string) (string, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+// writeStatsAtomically writes text to path via a temp file + rename, so a
+// crash mid-write cannot leave a truncated snapshot, and a pre-existing
+// symlink at path is replaced rather than followed.
+func writeStatsAtomically(path, text string) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".polybar-disk-traffic-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }() // no-op on success
+
+	if _, err := tmp.WriteString(text); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
 }
 
 func aggregate(stats []StatItem) (int64, int64) {
-	var totalReads int64 = 0
-	var totalWrites int64 = 0
+	var totalReads, totalWrites int64
 	for _, stat := range stats {
 		totalReads += stat.sectorsRead * SectorSize
 		totalWrites += stat.sectorsWritten * SectorSize
@@ -115,12 +239,13 @@ func aggregate(stats []StatItem) (int64, int64) {
 	return totalReads, totalWrites
 }
 
+// getMainStats filters out partition, dm-*, md*, loop*, zram*, etc. by
+// allow-listing whole-disk names. The previous `minorNumber == 0 ||` rule
+// double-counted every LVM/LUKS/RAID setup.
 func getMainStats(stats []StatItem) []StatItem {
-	pattern := regexp.MustCompile("^nvme\\dn\\d$|^sd[a-z]$")
-
 	var result []StatItem
 	for _, stat := range stats {
-		if stat.device.minorNumber == 0 || pattern.MatchString(stat.device.name) {
+		if mainDeviceRe.MatchString(stat.device.name) {
 			result = append(result, stat)
 		}
 	}
@@ -137,128 +262,74 @@ type Device struct {
 type StatItem struct {
 	device Device
 
-	// Field  1 -- # of reads completed
-	// This is the total number of reads completed successfully.
-	reads int64
-
-	// Field  2 -- # of reads merged, field 6 -- # of writes merged
-	// Reads and writes which are adjacent to each other may be merged for
-	// efficiency.  Thus two 4K reads may become one 8K read before it is
-	// ultimately handed to the disk, and so it will be counted (and queued)
-	// as only one I/O.This field lets you know how often this was done.
-	readsMerged int64
-
-	// Field  3 -- # of sectors read
-	// This is the total number of sectors read successfully.
-	sectorsRead int64
-
-	// Field  4 -- # of milliseconds spent reading
-	// This is the total number of milliseconds spent by all reads (as
-	// measured from __make_request() to end_that_request_last()).
-	timeMillisReads int64
-
-	// Field  5 -- # of writes completed
-	// This is the total number of writes completed successfully.
-	writes int64
-
-	// Field  6 -- # of writes merged
-	// See the description of field 2.
-	writesMerged int64
-
-	// Field  7 -- # of sectors written
-	// This is the total number of sectors written successfully.
-	sectorsWritten int64
-
-	// Field  8 -- # of milliseconds spent writing
-	// This is the total number of milliseconds spent by all writes (as
-	// measured from __make_request() to end_that_request_last()).
-	timeMillisWriting int64
-
-	// Field  9 -- # of I/Os currently in progress
-	// The only field that should go to zero.Incremented as requests are
-	// given to appropriate struct request_queue and decremented as they finish.
-	currentIops int64
-
-	// Field 10 -- # of milliseconds spent doing I/Os
-	// This field increases so long as field 9 is nonzero.
-	timeMillisIops int64
-
-	// Field 11 -- weighted # of milliseconds spent doing I/Os
-	// This field is incremented at each I/O start, I/O completion, I/O
-	// merge, or read of these stats by the number of I/Os in progress (field 9) times the number of milliseconds spent doing I/O since the
-	// last update of this field.This can provide an easy measure of both
-	// I/O completion time and the backlog that may be accumulating.
-	weightedTimeMillisIops int64
-
-	// Field 12 -- # of discards completed
-	// This is the total number of discards completed successfully.
-	discards int64
-
-	// Field 13 -- # of discards merged
-	// See the description of field 2
-	discardsMerged int64
-
-	// Field 14 -- # of sectors discarded
-	// This is the total number of sectors discarded successfully.
-	sectorsDiscarded int64
-
-	// Field 15 -- # of milliseconds spent discarding
-	// This is the total number of milliseconds spent by all discards (as
-	// measured from __make_request() to end_that_request_last()).
-	timeMillisDiscarding int64
+	reads                 int64
+	readsMerged           int64
+	sectorsRead           int64
+	timeMillisReads       int64
+	writes                int64
+	writesMerged          int64
+	sectorsWritten        int64
+	timeMillisWriting     int64
+	inFlightIos           int64 // field 11: "I/Os currently in progress" (not IOPS)
+	timeMillisIos         int64
+	weightedTimeMillisIos int64
+	discards              int64
+	discardsMerged        int64
+	sectorsDiscarded      int64
+	timeMillisDiscarding  int64
 }
 
 func parseStats(stats string) ([]StatItem, error) {
 	var items []StatItem
-
-	lines := strings.Split(stats, "\n")
-	for _, line := range lines {
+	for _, line := range strings.Split(stats, "\n") {
 		fields := strings.Fields(line)
-		statItem := createStatItem(fields)
-		items = append(items, statItem)
+		// 14 mandatory fields (kernels >= 4.18 add 4 discard fields).
+		// Old kernels must not be dropped wholesale.
+		if len(fields) < 14 {
+			continue
+		}
+		items = append(items, createStatItem(fields))
 	}
-
+	if len(items) == 0 {
+		// Empty/garbage file: caller should treat this as "no snapshot",
+		// not "all counters were zero".
+		return nil, errors.New("no parseable diskstat entries")
+	}
 	return items, nil
 }
 
-func readStatsFile(path string) (string, error) {
-	text, err := util.ReadTextFromFile(path)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(text), nil
-}
-
 func createStatItem(fields []string) StatItem {
-	return StatItem{
+	item := StatItem{
 		device: Device{
 			majorNumber: toIntOr0(fields[0]),
 			minorNumber: toIntOr0(fields[1]),
 			name:        fields[2],
 		},
-		reads:                  toIntOr0(fields[3]),
-		readsMerged:            toIntOr0(fields[4]),
-		sectorsRead:            toIntOr0(fields[5]),
-		timeMillisReads:        toIntOr0(fields[6]),
-		writes:                 toIntOr0(fields[7]),
-		writesMerged:           toIntOr0(fields[8]),
-		sectorsWritten:         toIntOr0(fields[9]),
-		timeMillisWriting:      toIntOr0(fields[10]),
-		currentIops:            toIntOr0(fields[11]),
-		timeMillisIops:         toIntOr0(fields[12]),
-		weightedTimeMillisIops: toIntOr0(fields[13]),
-		discards:               toIntOr0(fields[14]),
-		discardsMerged:         toIntOr0(fields[15]),
-		sectorsDiscarded:       toIntOr0(fields[16]),
-		timeMillisDiscarding:   toIntOr0(fields[17]),
+		reads:                 toIntOr0(fields[3]),
+		readsMerged:           toIntOr0(fields[4]),
+		sectorsRead:           toIntOr0(fields[5]),
+		timeMillisReads:       toIntOr0(fields[6]),
+		writes:                toIntOr0(fields[7]),
+		writesMerged:          toIntOr0(fields[8]),
+		sectorsWritten:        toIntOr0(fields[9]),
+		timeMillisWriting:     toIntOr0(fields[10]),
+		inFlightIos:           toIntOr0(fields[11]),
+		timeMillisIos:         toIntOr0(fields[12]),
+		weightedTimeMillisIos: toIntOr0(fields[13]),
 	}
+	if len(fields) >= 18 {
+		item.discards = toIntOr0(fields[14])
+		item.discardsMerged = toIntOr0(fields[15])
+		item.sectorsDiscarded = toIntOr0(fields[16])
+		item.timeMillisDiscarding = toIntOr0(fields[17])
+	}
+	return item
 }
 
 func toIntOr0(s string) int64 {
-	value, err := strconv.Atoi(s)
+	value, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
 		return 0
-	} else {
-		return int64(value)
 	}
+	return value
 }
