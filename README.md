@@ -34,6 +34,7 @@ stable — no layout jitter as traffic starts and stops. This is a personal pref
 
 
 Using colors is the intended way of using it, entirely up to the user's mnemonics. 
+
 <img width="190" height="27" alt="scrot" src="https://github.com/user-attachments/assets/b2b57585-9318-4c3a-8e02-b88a69d7cb6a" />
 
 Notice: This was written mostly with AI, whoops! Filthy, I know. 
