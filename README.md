@@ -18,6 +18,12 @@ render a block-character ramp (`⠀ ▁ ▂ ▃ ▄ ▅ ▆ ▇ █`) representi
 | `network` | `%ramp_received%`   | incoming network traffic   |
 | `network` | `%ramp_transmitted%`| outgoing network traffic   |
 
+
+```shell
+> disk "%ramp_read% %ramp_write%"
+▃ █
+```
+
 Read and write (and received/transmitted) are **independent** — each has its
 own scale, so a disk that reads fast but writes slowly, or an asymmetric
 network link, still produces a meaningful ramp in both directions.
@@ -31,7 +37,3 @@ Using colors is the intended way of using it, entirely up to the user's mnemonic
 
 Notice: This was written mostly with AI, whoops! Filthy, I know. 
 
-
-```shell
-> disk "%ramp_read% %ramp_write%"
-▃ █
