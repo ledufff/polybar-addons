@@ -9,7 +9,7 @@ from upstream.
 ## What's new
 
 Both `disk` and `network` now expose two extra template placeholders each, which
-render a block-character ramp (`▁▂▃▄▅▆▇█`) representing the current throughput:
+render a block-character ramp (`⠀ ▁ ▂ ▃ ▄ ▅ ▆ ▇ █`) representing the current throughput:
 
 | Program   | Placeholder         | Tracks                     |
 |-----------|---------------------|----------------------------|
@@ -24,7 +24,7 @@ network link, still produces a meaningful ramp in both directions.
 
 When the corresponding rate is exactly zero, the ramp renders a visually-empty
 character (`⠀`, U+2800) instead of disappearing. This keeps the module width
-stable — no layout jitter as traffic starts and stops.
+stable — no layout jitter as traffic starts and stops. This is a personal preference; when there is no activity I prefer to have an empty space, others will prefer the minimum block-character '▁'
 
 
 Using colors is the intended way of using it, entirely up to the user's mnemonics. 
